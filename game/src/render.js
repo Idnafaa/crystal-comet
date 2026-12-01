@@ -1,334 +1,476 @@
-// Drawing only: world state plus a screen name in, pixels out. A fixed
-// 1280x720 stage is letterboxed into the window. Everything is drawn
-// with canvas paths — a sleek comet-chaser ship, faceted crystal foes,
-// glowing cores — over a two-band nebula with a slow parallax starfield.
+// Crystal Comet — everything the player sees.
+//
+// One entry point, drawScene, paints a whole frame in stage space
+// (1280x720): the neon backdrop, the ship and the swarm, the cores
+// and bolts, the sparks, the HUD and, when the run is not in play,
+// the title, pause or game-over panel. The letterbox transform is
+// the main loop's job; this file only ever draws inside the stage.
 
-import { FONT, LIVES_AT_START, PALETTE, STAGE } from './config.js';
-import { KIND_BULWARK, KIND_DART } from './world.js';
+import { STAGE, SHIP, PALETTE, FONT, TWIN_SECONDS } from './config.js';
 import { makeRandom } from './random.js';
+import { waveQuota, waveProgress } from './world.js';
 
-export const SCREEN_TITLE = 'title';
-export const SCREEN_PLAY = 'play';
-export const SCREEN_PAUSED = 'paused';
-export const SCREEN_OVER = 'over';
-
-// The starfield is fixed at load: the same sky every visit.
-const STARS = [];
-{
-  const random = makeRandom(20261201);
-  for (let i = 0; i < 150; i += 1) {
-    STARS.push({
-      x: random() * STAGE.width,
-      y: random() * STAGE.height,
-      size: 1 + random() * 2.2,
-      depth: 0.25 + random() * 0.75,
-      twinkle: random() * Math.PI * 2,
+const STAR_SEED = 20261201;
+const stars = (() => {
+  const rng = makeRandom(STAR_SEED);
+  const list = [];
+  for (let i = 0; i < 120; i += 1) {
+    list.push({
+      x: rng() * STAGE.width,
+      y: rng() * STAGE.height,
+      r: 0.6 + rng() * 1.7,
+      tw: 0.6 + rng() * 2.4,
+      ph: rng() * Math.PI * 2,
     });
+  }
+  return list;
+})();
+
+function hexGlow(ctx, x, y, radius, color, alpha) {
+  const grad = ctx.createRadialGradient(x, y, 0, x, y, radius);
+  grad.addColorStop(0, color);
+  grad.addColorStop(1, 'rgba(0,0,0,0)');
+  ctx.globalAlpha = alpha;
+  ctx.fillStyle = grad;
+  ctx.fillRect(x - radius, y - radius, radius * 2, radius * 2);
+  ctx.globalAlpha = 1;
+}
+
+function paintBackdrop(ctx, t) {
+  const sky = ctx.createLinearGradient(0, 0, 0, STAGE.height);
+  sky.addColorStop(0, PALETTE.void);
+  sky.addColorStop(0.6, PALETTE.deep);
+  sky.addColorStop(1, '#0a0f28');
+  ctx.fillStyle = sky;
+  ctx.fillRect(0, 0, STAGE.width, STAGE.height);
+
+  hexGlow(ctx, 240, 130, 420, PALETTE.nebulaA, 0.16);
+  hexGlow(ctx, 1060, 560, 460, PALETTE.nebulaB, 0.14);
+  hexGlow(ctx, 980, 110, 300, '#123a5c', 0.1);
+
+  for (const star of stars) {
+    const a = 0.35 + 0.45 * (0.5 + 0.5 * Math.sin(t * star.tw + star.ph));
+    ctx.globalAlpha = a;
+    ctx.fillStyle = PALETTE.star;
+    ctx.beginPath();
+    ctx.arc(star.x, star.y, star.r, 0, Math.PI * 2);
+    ctx.fill();
+  }
+  ctx.globalAlpha = 1;
+
+  // Two slow comet streaks crossing the sky, purely decorative.
+  for (let i = 0; i < 2; i += 1) {
+    const span = (t * (26 + i * 14) + i * 640) % (STAGE.width + 480);
+    const cx = STAGE.width + 120 - span;
+    const cy = 90 + i * 210 + Math.sin(t * 0.4 + i * 2) * 24;
+    const tail = ctx.createLinearGradient(cx, cy, cx + 130, cy - 42);
+    tail.addColorStop(0, 'rgba(94,231,255,0.5)');
+    tail.addColorStop(1, 'rgba(94,231,255,0)');
+    ctx.strokeStyle = tail;
+    ctx.lineWidth = 2.5;
+    ctx.beginPath();
+    ctx.moveTo(cx, cy);
+    ctx.lineTo(cx + 130, cy - 42);
+    ctx.stroke();
+    ctx.fillStyle = '#eafffb';
+    ctx.beginPath();
+    ctx.arc(cx, cy, 2.6, 0, Math.PI * 2);
+    ctx.fill();
+  }
+
+  ctx.strokeStyle = 'rgba(55,242,212,0.16)';
+  ctx.lineWidth = 2;
+  ctx.beginPath();
+  ctx.moveTo(0, STAGE.floorY + 30);
+  ctx.lineTo(STAGE.width, STAGE.floorY + 30);
+  ctx.stroke();
+  ctx.fillStyle = 'rgba(55,242,212,0.05)';
+  ctx.fillRect(0, STAGE.floorY + 30, STAGE.width, STAGE.height - STAGE.floorY - 30);
+}
+
+function paintBolt(ctx, bolt) {
+  ctx.save();
+  ctx.shadowColor = PALETTE.bolt;
+  ctx.shadowBlur = 12;
+  ctx.fillStyle = PALETTE.bolt;
+  ctx.beginPath();
+  ctx.roundRect(bolt.x - 3, bolt.y - 10, 6, 20, 3);
+  ctx.fill();
+  ctx.restore();
+  ctx.fillStyle = '#fffbe0';
+  ctx.beginPath();
+  ctx.roundRect(bolt.x - 1.5, bolt.y - 7, 3, 12, 1.5);
+  ctx.fill();
+}
+
+function paintShipShape(ctx, x, y, scale, tilt, flame) {
+  ctx.save();
+  ctx.translate(x, y);
+  ctx.rotate(tilt);
+  ctx.scale(scale, scale);
+  if (flame > 0) {
+    ctx.fillStyle = '#ff9f43';
+    ctx.beginPath();
+    ctx.moveTo(-6, 16);
+    ctx.lineTo(0, 16 + 14 + flame * 10);
+    ctx.lineTo(6, 16);
+    ctx.closePath();
+    ctx.fill();
+    ctx.fillStyle = '#ffe45e';
+    ctx.beginPath();
+    ctx.moveTo(-3.5, 16);
+    ctx.lineTo(0, 16 + 7 + flame * 6);
+    ctx.lineTo(3.5, 16);
+    ctx.closePath();
+    ctx.fill();
+  }
+  ctx.fillStyle = PALETTE.ship;
+  ctx.beginPath();
+  ctx.moveTo(0, -20);
+  ctx.lineTo(7, 6);
+  ctx.lineTo(20, 16);
+  ctx.lineTo(7, 12);
+  ctx.lineTo(-7, 12);
+  ctx.lineTo(-20, 16);
+  ctx.lineTo(-7, 6);
+  ctx.closePath();
+  ctx.fill();
+  ctx.fillStyle = PALETTE.shipCore;
+  ctx.beginPath();
+  ctx.moveTo(0, -13);
+  ctx.lineTo(4.5, 4);
+  ctx.lineTo(-4.5, 4);
+  ctx.closePath();
+  ctx.fill();
+  ctx.restore();
+}
+
+function paintShip(ctx, run) {
+  const ship = run.ship;
+  const flame = 0.6 + 0.4 * Math.sin(run.time * 31);
+  ctx.save();
+  ctx.shadowColor = PALETTE.ship;
+  ctx.shadowBlur = 18;
+  paintShipShape(ctx, ship.x, ship.y, 1, ship.tilt, flame);
+  ctx.restore();
+
+  if (run.twinLeft > 0) {
+    ctx.save();
+    ctx.strokeStyle = PALETTE.twin;
+    ctx.lineWidth = 3;
+    ctx.lineCap = 'round';
+    ctx.beginPath();
+    ctx.moveTo(ship.x - 15, ship.y - 8);
+    ctx.lineTo(ship.x - 15, ship.y - 30);
+    ctx.moveTo(ship.x + 15, ship.y - 8);
+    ctx.lineTo(ship.x + 15, ship.y - 30);
+    ctx.stroke();
+    ctx.restore();
+  }
+
+  if (run.shieldLeft > 0) {
+    const pulse = 0.35 + 0.25 * Math.sin(run.time * 18);
+    ctx.save();
+    ctx.globalAlpha = pulse;
+    ctx.strokeStyle = PALETTE.shipCore;
+    ctx.lineWidth = 2.5;
+    ctx.beginPath();
+    ctx.arc(ship.x, ship.y, 34, 0, Math.PI * 2);
+    ctx.stroke();
+    ctx.restore();
   }
 }
 
-export function createRenderer(canvas) {
-  const ctx = canvas.getContext('2d');
-  const view = { scale: 1, x: 0, y: 0 };
-
-  function fitCanvas() {
-    const ratio = window.devicePixelRatio || 1;
-    canvas.width = Math.round(window.innerWidth * ratio);
-    canvas.height = Math.round(window.innerHeight * ratio);
-    view.scale = Math.min(canvas.width / STAGE.width, canvas.height / STAGE.height);
-    view.x = (canvas.width - STAGE.width * view.scale) / 2;
-    view.y = (canvas.height - STAGE.height * view.scale) / 2;
-  }
-  window.addEventListener('resize', fitCanvas);
-  fitCanvas();
-
-  function label(value, x, y, size, color, align = 'center', weight = 700) {
-    ctx.font = `${weight} ${size}px ${FONT}`;
-    ctx.fillStyle = color;
-    ctx.textAlign = align;
-    ctx.textBaseline = 'alphabetic';
-    ctx.fillText(value, x, y);
-  }
-
-  function paintSky(state) {
-    const gradient = ctx.createLinearGradient(0, 0, 0, STAGE.height);
-    gradient.addColorStop(0, PALETTE.deep);
-    gradient.addColorStop(0.55, PALETTE.void);
-    gradient.addColorStop(1, '#160b2e');
-    ctx.fillStyle = gradient;
-    ctx.fillRect(0, 0, STAGE.width, STAGE.height);
-
-    // Two soft nebula washes.
-    for (const [x, y, r, color] of [[300, 170, 340, PALETTE.nebulaA], [1010, 480, 380, PALETTE.nebulaB]]) {
-      const wash = ctx.createRadialGradient(x, y, 0, x, y, r);
-      wash.addColorStop(0, `${color}55`);
-      wash.addColorStop(1, `${color}00`);
-      ctx.fillStyle = wash;
-      ctx.fillRect(x - r, y - r, r * 2, r * 2);
-    }
-
-    for (const star of STARS) {
-      const drift = (state.elapsed * 26 * star.depth) % (STAGE.height + 8);
-      const y = (star.y + drift) % (STAGE.height + 8) - 4;
-      const glow = 0.55 + 0.45 * Math.sin(state.elapsed * 2 + star.twinkle);
-      ctx.globalAlpha = glow;
-      ctx.fillStyle = PALETTE.star;
-      ctx.fillRect(star.x, y, star.size, star.size);
-    }
-    ctx.globalAlpha = 1;
-
-    // The comet lane's floor line.
-    ctx.fillStyle = '#37f2d433';
-    ctx.fillRect(0, STAGE.floorY, STAGE.width, 2);
-    ctx.fillStyle = '#37f2d40f';
-    ctx.fillRect(0, STAGE.floorY + 2, STAGE.width, STAGE.height - STAGE.floorY);
-  }
-
-  function paintShip(state) {
-    const ship = state.ship;
-    if (state.lives <= 0) return;
-    // Blink while the shield recharges after a hit.
-    if (ship.shield > 0 && Math.floor(ship.shield * 12) % 2 === 0) return;
-    const cx = ship.x + ship.w / 2;
-    const cy = ship.y + ship.h / 2;
-    ctx.save();
-    ctx.translate(cx, cy);
-    ctx.rotate(ship.lean * 0.28);
-    // Engine flame.
-    const flicker = 8 + Math.sin(state.elapsed * 40) * 3;
-    ctx.fillStyle = '#ffb347';
+function paintFoe(ctx, foe, t) {
+  ctx.save();
+  ctx.translate(foe.x, foe.y);
+  if (foe.kind === 'shard') {
+    ctx.rotate(Math.sin(t * 1.3 + foe.wob) * 0.35);
+    ctx.shadowColor = PALETTE.shard;
+    ctx.shadowBlur = 14;
+    ctx.fillStyle = foe.flash > 0 ? '#ffffff' : PALETTE.shard;
     ctx.beginPath();
-    ctx.moveTo(-7, ship.h / 2 - 2);
-    ctx.lineTo(0, ship.h / 2 + flicker);
-    ctx.lineTo(7, ship.h / 2 - 2);
+    ctx.moveTo(0, -foe.r);
+    ctx.lineTo(foe.r * 0.8, 0);
+    ctx.lineTo(0, foe.r);
+    ctx.lineTo(-foe.r * 0.8, 0);
     ctx.closePath();
     ctx.fill();
-    // Wings and hull.
+    ctx.shadowBlur = 0;
+    ctx.strokeStyle = 'rgba(255,255,255,0.55)';
+    ctx.lineWidth = 1.5;
+    ctx.beginPath();
+    ctx.moveTo(0, -foe.r * 0.55);
+    ctx.lineTo(0, foe.r * 0.55);
+    ctx.moveTo(-foe.r * 0.45, 0);
+    ctx.lineTo(foe.r * 0.45, 0);
+    ctx.stroke();
+  } else if (foe.kind === 'dart') {
+    const heading = Math.atan2(foe.dvy, foe.dvx) + Math.PI / 2;
+    ctx.rotate(foe.dashLeft > 0 ? heading : Math.sin(t * 2 + foe.wob) * 0.2);
+    ctx.shadowColor = PALETTE.dart;
+    ctx.shadowBlur = 12;
+    ctx.fillStyle = foe.flash > 0 ? '#ffffff' : PALETTE.dart;
+    ctx.beginPath();
+    ctx.moveTo(0, foe.r);
+    ctx.lineTo(foe.r * 0.55, -foe.r * 0.4);
+    ctx.lineTo(0, -foe.r * 0.1);
+    ctx.lineTo(-foe.r * 0.55, -foe.r * 0.4);
+    ctx.closePath();
+    ctx.fill();
+    ctx.shadowBlur = 0;
+    ctx.fillStyle = '#fff3d6';
+    ctx.beginPath();
+    ctx.arc(0, foe.r * 0.25, 3.5, 0, Math.PI * 2);
+    ctx.fill();
+  } else {
+    ctx.rotate(Math.sin(t * 0.7 + foe.wob) * 0.12);
+    ctx.shadowColor = PALETTE.bulwark;
+    ctx.shadowBlur = 16;
+    ctx.fillStyle = foe.flash > 0 ? '#ffffff' : PALETTE.bulwark;
+    ctx.beginPath();
+    for (let i = 0; i < 6; i += 1) {
+      const a = (Math.PI / 3) * i - Math.PI / 2;
+      const px = Math.cos(a) * foe.r;
+      const py = Math.sin(a) * foe.r;
+      if (i === 0) ctx.moveTo(px, py);
+      else ctx.lineTo(px, py);
+    }
+    ctx.closePath();
+    ctx.fill();
+    ctx.shadowBlur = 0;
+    ctx.fillStyle = 'rgba(20,8,40,0.65)';
+    ctx.beginPath();
+    ctx.arc(0, 0, foe.r * 0.52, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.fillStyle = '#efe2ff';
+    for (let i = 0; i < foe.maxHp; i += 1) {
+      ctx.globalAlpha = i < foe.hp ? 1 : 0.25;
+      ctx.beginPath();
+      ctx.arc((i - (foe.maxHp - 1) / 2) * 11, 0, 3.2, 0, Math.PI * 2);
+      ctx.fill();
+    }
+    ctx.globalAlpha = 1;
+  }
+  ctx.restore();
+}
+
+function paintCore(ctx, core, t) {
+  const blink = core.life < 1.5 ? (Math.sin(t * 14) > 0 ? 1 : 0.25) : 1;
+  const color = core.kind === 'twin' ? PALETTE.twin : PALETTE.core;
+  const bob = Math.sin(t * 3 + core.x) * 2;
+  ctx.save();
+  ctx.globalAlpha = blink;
+  ctx.translate(core.x, core.y + bob);
+  ctx.rotate(Math.PI / 4 + Math.sin(t * 1.8 + core.y * 0.01) * 0.15);
+  ctx.shadowColor = color;
+  ctx.shadowBlur = 14;
+  ctx.fillStyle = color;
+  const s = 11;
+  ctx.fillRect(-s / 2, -s / 2, s, s);
+  ctx.shadowBlur = 0;
+  ctx.fillStyle = 'rgba(255,255,255,0.85)';
+  ctx.fillRect(-2.5, -2.5, 5, 5);
+  ctx.restore();
+  if (core.kind === 'twin') {
+    ctx.save();
+    ctx.globalAlpha = 0.8 * blink;
+    ctx.strokeStyle = PALETTE.twin;
+    ctx.lineWidth = 1.5;
+    ctx.beginPath();
+    ctx.arc(core.x, core.y + bob, 17 + Math.sin(t * 4) * 2, 0, Math.PI * 2);
+    ctx.stroke();
+    ctx.restore();
+  }
+}
+
+function paintSparks(ctx, sparks) {
+  for (const spark of sparks) {
+    ctx.globalAlpha = Math.max(0, spark.life / spark.max);
+    ctx.fillStyle = spark.color;
+    ctx.beginPath();
+    ctx.arc(spark.x, spark.y, spark.size, 0, Math.PI * 2);
+    ctx.fill();
+  }
+  ctx.globalAlpha = 1;
+}
+
+function paintHud(ctx, run, ui) {
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'alphabetic';
+
+  ctx.fillStyle = PALETTE.dim;
+  ctx.font = `600 13px ${FONT}`;
+  ctx.fillText('S C O R E', STAGE.width / 2, 30);
+  ctx.fillStyle = PALETTE.ink;
+  ctx.font = `700 30px ${FONT}`;
+  ctx.fillText(String(run.score).padStart(6, '0'), STAGE.width / 2, 62);
+
+  if (run.chain > 1) {
+    ctx.fillStyle = PALETTE.core;
+    ctx.font = `700 17px ${FONT}`;
+    ctx.fillText(`CHAIN x${run.chain}`, STAGE.width / 2, 88);
+  }
+  if (run.twinLeft > 0) {
+    ctx.fillStyle = PALETTE.twin;
+    ctx.font = `700 15px ${FONT}`;
+    ctx.fillText(`TWIN GUNS ${Math.ceil(run.twinLeft)}s`, STAGE.width / 2, run.chain > 1 ? 110 : 88);
+    const frac = Math.max(0, run.twinLeft / TWIN_SECONDS);
+    ctx.fillStyle = 'rgba(141,255,110,0.25)';
+    ctx.fillRect(STAGE.width / 2 - 45, (run.chain > 1 ? 118 : 96), 90, 5);
+    ctx.fillStyle = PALETTE.twin;
+    ctx.fillRect(STAGE.width / 2 - 45, (run.chain > 1 ? 118 : 96), 90 * frac, 5);
+  }
+
+  ctx.textAlign = 'left';
+  ctx.fillStyle = PALETTE.dim;
+  ctx.font = `600 13px ${FONT}`;
+  ctx.fillText('L I V E S', 28, 30);
+  for (let i = 0; i < Math.max(0, run.lives); i += 1) {
+    paintShipShape(ctx, 44 + i * 34, 52, 0.55, 0, 0);
+  }
+  if (ui.best > 0) {
+    ctx.fillStyle = PALETTE.dim;
+    ctx.font = `600 13px ${FONT}`;
+    ctx.fillText(`BEST ${ui.best}`, 28, 84);
+  }
+
+  ctx.textAlign = 'right';
+  ctx.fillStyle = PALETTE.dim;
+  ctx.font = `600 13px ${FONT}`;
+  ctx.fillText('W A V E', STAGE.width - 28, 30);
+  ctx.fillStyle = PALETTE.ink;
+  ctx.font = `700 30px ${FONT}`;
+  ctx.fillText(String(run.wave), STAGE.width - 28, 62);
+
+  const quota = waveQuota(run.wave);
+  const done = Math.min(run.kills, quota);
+  if (quota <= 24) {
+    for (let i = 0; i < quota; i += 1) {
+      ctx.fillStyle = i < done ? PALETTE.ship : 'rgba(147,164,200,0.35)';
+      ctx.beginPath();
+      ctx.arc(STAGE.width - 28 - i * 11, 80, 3.5, 0, Math.PI * 2);
+      ctx.fill();
+    }
+  } else {
+    ctx.fillStyle = 'rgba(147,164,200,0.35)';
+    ctx.fillRect(STAGE.width - 28 - 132, 74, 132, 7);
     ctx.fillStyle = PALETTE.ship;
-    ctx.beginPath();
-    ctx.moveTo(0, -ship.h / 2);
-    ctx.lineTo(ship.w / 2, ship.h / 2 - 4);
-    ctx.lineTo(ship.w / 4, ship.h / 2 - 12);
-    ctx.lineTo(-ship.w / 4, ship.h / 2 - 12);
-    ctx.lineTo(-ship.w / 2, ship.h / 2 - 4);
-    ctx.closePath();
-    ctx.fill();
-    // Twin gun barrels, so the power-up is visible on the ship itself.
-    if (ship.twinLeft > 0) {
-      ctx.fillStyle = PALETTE.twin;
-      ctx.fillRect(-14, -ship.h / 2 - 2, 4, 12);
-      ctx.fillRect(10, -ship.h / 2 - 2, 4, 12);
-    }
-    ctx.fillStyle = PALETTE.shipCore;
-    ctx.beginPath();
-    ctx.arc(0, -2, 5.5, 0, Math.PI * 2);
-    ctx.fill();
-    ctx.restore();
-    if (ship.shield > 0) {
-      ctx.strokeStyle = '#5ee7ff88';
-      ctx.lineWidth = 2;
-      ctx.beginPath();
-      ctx.arc(cx, cy, 34, 0, Math.PI * 2);
-      ctx.stroke();
-    }
+    ctx.fillRect(STAGE.width - 28 - 132, 74, 132 * waveProgress(run), 7);
+    ctx.fillStyle = PALETTE.dim;
+    ctx.font = `600 12px ${FONT}`;
+    ctx.fillText(`${done}/${quota}`, STAGE.width - 28, 100);
   }
 
-  function paintFoe(foe) {
-    const cx = foe.x + foe.w / 2;
-    const cy = foe.y + foe.h / 2;
-    const spin = foe.age * (foe.kind === KIND_DART ? 2.4 : 0.7) + foe.phase;
-    ctx.save();
-    ctx.translate(cx, cy);
-    ctx.rotate(spin);
-    if (foe.kind === KIND_BULWARK) {
-      ctx.fillStyle = PALETTE.bulwark;
-      ctx.beginPath();
-      for (let i = 0; i < 6; i += 1) {
-        const a = (i / 6) * Math.PI * 2;
-        const r = foe.w / 2;
-        if (i === 0) ctx.moveTo(Math.cos(a) * r, Math.sin(a) * r);
-        else ctx.lineTo(Math.cos(a) * r, Math.sin(a) * r);
-      }
-      ctx.closePath();
-      ctx.fill();
-      ctx.fillStyle = '#e9c6ff';
-      ctx.beginPath();
-      ctx.arc(0, 0, foe.w / 5, 0, Math.PI * 2);
-      ctx.fill();
-    } else if (foe.kind === KIND_DART) {
-      ctx.fillStyle = PALETTE.dart;
-      ctx.beginPath();
-      ctx.moveTo(0, foe.h / 2);
-      ctx.lineTo(foe.w / 2, -foe.h / 3);
-      ctx.lineTo(0, -foe.h / 6);
-      ctx.lineTo(-foe.w / 2, -foe.h / 3);
-      ctx.closePath();
-      ctx.fill();
-    } else {
-      ctx.fillStyle = PALETTE.shard;
-      ctx.beginPath();
-      ctx.moveTo(0, -foe.h / 2);
-      ctx.lineTo(foe.w / 2, -foe.h / 8);
-      ctx.lineTo(foe.w / 4, foe.h / 2);
-      ctx.lineTo(-foe.w / 3, foe.h / 3);
-      ctx.lineTo(-foe.w / 2, -foe.h / 4);
-      ctx.closePath();
-      ctx.fill();
-      ctx.fillStyle = '#ffd3dc';
-      ctx.beginPath();
-      ctx.moveTo(0, -foe.h / 4);
-      ctx.lineTo(foe.w / 5, 0);
-      ctx.lineTo(-foe.w / 6, foe.h / 5);
-      ctx.closePath();
-      ctx.fill();
-    }
-    ctx.restore();
-    if (foe.kind === KIND_BULWARK && foe.hp < foe.maxHp) {
-      ctx.fillStyle = '#00000066';
-      ctx.fillRect(foe.x, foe.y - 12, foe.w, 6);
-      ctx.fillStyle = PALETTE.twin;
-      ctx.fillRect(foe.x, foe.y - 12, foe.w * (foe.hp / foe.maxHp), 6);
-    }
+  if (ui.muted) {
+    ctx.textAlign = 'right';
+    ctx.fillStyle = PALETTE.dim;
+    ctx.font = `600 12px ${FONT}`;
+    ctx.fillText('MUTED  (M)', STAGE.width - 28, STAGE.height - 20);
   }
+}
 
-  function paintCore(core, elapsed) {
-    const cx = core.x + core.w / 2;
-    const cy = core.y + core.h / 2;
-    // Blink as the core ages out.
-    if (core.age > 5 && Math.floor(core.age * 6) % 2 === 0) return;
-    const pulse = 1 + Math.sin(elapsed * 6 + core.x) * 0.12;
-    ctx.save();
-    ctx.translate(cx, cy);
-    ctx.scale(pulse, pulse);
-    ctx.rotate(elapsed * 1.8 + core.x);
-    ctx.fillStyle = core.twin ? PALETTE.twin : PALETTE.core;
-    ctx.beginPath();
-    ctx.moveTo(0, -core.h / 2);
-    ctx.lineTo(core.w / 3, -core.h / 6);
-    ctx.lineTo(core.w / 2, 0);
-    ctx.lineTo(core.w / 3, core.h / 6);
-    ctx.lineTo(0, core.h / 2);
-    ctx.lineTo(-core.w / 3, core.h / 6);
-    ctx.lineTo(-core.w / 2, 0);
-    ctx.lineTo(-core.w / 3, -core.h / 6);
-    ctx.closePath();
-    ctx.fill();
-    ctx.fillStyle = '#ffffff';
-    ctx.beginPath();
-    ctx.arc(0, 0, 3.4, 0, Math.PI * 2);
-    ctx.fill();
-    ctx.restore();
+function panel(ctx) {
+  ctx.fillStyle = 'rgba(4,6,16,0.62)';
+  ctx.fillRect(0, 0, STAGE.width, STAGE.height);
+}
+
+function neonTitle(ctx, text, y, size, color) {
+  ctx.save();
+  ctx.textAlign = 'center';
+  ctx.font = `800 ${size}px ${FONT}`;
+  ctx.shadowColor = color;
+  ctx.shadowBlur = 26;
+  ctx.fillStyle = color;
+  ctx.fillText(text, STAGE.width / 2, y);
+  ctx.restore();
+}
+
+function paintTitle(ctx, run, ui) {
+  panel(ctx);
+  neonTitle(ctx, 'CRYSTAL COMET', 218, 64, PALETTE.ship);
+  ctx.textAlign = 'center';
+  ctx.fillStyle = PALETTE.ink;
+  ctx.font = `400 21px ${FONT}`;
+  ctx.fillText('a neon swarm shooter', STAGE.width / 2, 258);
+  ctx.fillStyle = PALETTE.dim;
+  ctx.font = `400 17px ${FONT}`;
+  ctx.fillText('ARROWS / WASD — steer      SPACE / Z — fire      P — pause      M — mute', STAGE.width / 2, 316);
+  ctx.fillText('Blast the swarm. Dive for cores: each core raises your chain — one hit resets it.', STAGE.width / 2, 348);
+  ctx.fillText('Green cores arm twin guns for 12 seconds.', STAGE.width / 2, 376);
+  if (ui.best > 0) {
+    ctx.fillStyle = PALETTE.core;
+    ctx.font = `700 17px ${FONT}`;
+    ctx.fillText(`BEST SCORE  ${ui.best}`, STAGE.width / 2, 424);
   }
+  const blink = 0.65 + 0.35 * Math.sin(run.time * 4);
+  ctx.globalAlpha = blink;
+  ctx.fillStyle = PALETTE.bolt;
+  ctx.font = `700 24px ${FONT}`;
+  ctx.fillText('PRESS SPACE TO FLY', STAGE.width / 2, 486);
+  ctx.globalAlpha = 1;
+}
 
-  function paintHud(state) {
-    // Score, top centre, big.
-    label('SCORE', STAGE.width / 2, 34, 17, PALETTE.dim);
-    label(String(state.score), STAGE.width / 2, 74, 40, PALETTE.ink);
-    if (state.multiplier > 1) {
-      label(`x${state.multiplier} CHAIN ${state.chain}`, STAGE.width / 2, 102, 19, PALETTE.core);
-    }
-    // Lives, top-left corner, as little ships.
-    label('LIVES', 26, 36, 17, PALETTE.dim, 'left');
-    for (let i = 0; i < LIVES_AT_START; i += 1) {
-      const x = 34 + i * 34;
-      const y = 62;
-      ctx.fillStyle = i < state.lives ? PALETTE.ship : PALETTE.darkIcon;
-      ctx.beginPath();
-      ctx.moveTo(x, y - 13);
-      ctx.lineTo(x + 11, y + 10);
-      ctx.lineTo(x, y + 4);
-      ctx.lineTo(x - 11, y + 10);
-      ctx.closePath();
-      ctx.fill();
-    }
-    // Wave, top-right corner, with progress pips.
-    label(`WAVE ${state.wave}`, STAGE.width - 26, 40, 26, PALETTE.ink, 'right');
-    const pipTotal = Math.min(state.killsNeeded, 24);
-    for (let i = 0; i < pipTotal; i += 1) {
-      ctx.fillStyle = i < state.killsThisWave ? PALETTE.bolt : PALETTE.darkIcon;
-      ctx.fillRect(STAGE.width - 26 - pipTotal * 12 + i * 12, 52, 8, 8);
-    }
-    if (state.ship.twinLeft > 0) {
-      label(`TWIN GUNS ${Math.ceil(state.ship.twinLeft)}s`, STAGE.width - 26, 92, 17, PALETTE.twin, 'right');
-    }
-    if (state.bannerLeft > 0 && state.wave > 0) {
-      label(`— WAVE ${state.wave} —`, STAGE.width / 2, 210, 44, PALETTE.bolt);
-    }
+function paintPaused(ctx) {
+  panel(ctx);
+  neonTitle(ctx, 'PAUSED', 330, 58, PALETTE.ink);
+  ctx.textAlign = 'center';
+  ctx.fillStyle = PALETTE.dim;
+  ctx.font = `400 19px ${FONT}`;
+  ctx.fillText('Press P to resume', STAGE.width / 2, 384);
+}
+
+function paintOver(ctx, run, ui) {
+  panel(ctx);
+  neonTitle(ctx, 'GAME OVER', 268, 60, PALETTE.warn);
+  ctx.textAlign = 'center';
+  ctx.fillStyle = PALETTE.ink;
+  ctx.font = `400 20px ${FONT}`;
+  ctx.fillText(`FINAL SCORE   ${run.score}`, STAGE.width / 2, 330);
+  ctx.fillStyle = PALETTE.dim;
+  ctx.font = `400 18px ${FONT}`;
+  ctx.fillText(`reached wave ${run.wave}`, STAGE.width / 2, 364);
+  if (run.score >= ui.best && run.score > 0) {
+    ctx.fillStyle = PALETTE.bolt;
+    ctx.font = `700 18px ${FONT}`;
+    ctx.fillText('NEW BEST!', STAGE.width / 2, 398);
   }
+  const blink = 0.65 + 0.35 * Math.sin(run.time * 4);
+  ctx.globalAlpha = blink;
+  ctx.fillStyle = PALETTE.bolt;
+  ctx.font = `700 23px ${FONT}`;
+  ctx.fillText('PRESS SPACE TO FLY AGAIN', STAGE.width / 2, 462);
+  ctx.globalAlpha = 1;
+}
 
-  function paintPanel(title, titleColor, lines, prompt) {
-    const width = 680;
-    const height = 150 + lines.length * 38 + 84;
-    const x = (STAGE.width - width) / 2;
-    const y = (STAGE.height - height) / 2;
-    ctx.fillStyle = PALETTE.panel;
-    ctx.fillRect(x, y, width, height);
-    ctx.strokeStyle = PALETTE.panelEdge;
-    ctx.lineWidth = 3;
-    ctx.strokeRect(x, y, width, height);
-    label(title, STAGE.width / 2, y + 88, 56, titleColor);
-    lines.forEach((line, i) => {
-      label(line.text, STAGE.width / 2, y + 150 + i * 38, line.size || 23, line.color || PALETTE.dim);
-    });
-    label(prompt, STAGE.width / 2, y + height - 34, 24, PALETTE.bolt);
-  }
+function paintBanner(ctx, banner) {
+  if (!banner) return;
+  ctx.save();
+  ctx.globalAlpha = Math.max(0, Math.min(1, banner.left * 1.4));
+  ctx.textAlign = 'center';
+  ctx.font = `800 34px ${FONT}`;
+  ctx.shadowColor = PALETTE.bolt;
+  ctx.shadowBlur = 18;
+  ctx.fillStyle = PALETTE.bolt;
+  ctx.fillText(banner.text, STAGE.width / 2, 150);
+  ctx.restore();
+}
 
-  function draw(state, screen, best) {
-    ctx.setTransform(1, 0, 0, 1, 0, 0);
-    ctx.fillStyle = PALETTE.void;
-    ctx.fillRect(0, 0, canvas.width, canvas.height);
-    const shakeX = state.shakeLeft > 0 ? Math.sin(state.elapsed * 90) * state.shakeLeft * 16 : 0;
-    const shakeY = state.shakeLeft > 0 ? Math.cos(state.elapsed * 77) * state.shakeLeft * 12 : 0;
-    ctx.setTransform(view.scale, 0, 0, view.scale, view.x + shakeX * view.scale, view.y + shakeY * view.scale);
-
-    paintSky(state);
-    for (const core of state.cores) if (core.active) paintCore(core, state.elapsed);
-    for (const bolt of state.bolts) {
-      if (!bolt.active) continue;
-      ctx.fillStyle = PALETTE.bolt;
-      ctx.fillRect(bolt.x, bolt.y, bolt.w, bolt.h);
-      ctx.fillStyle = '#fff6bf';
-      ctx.fillRect(bolt.x + 2, bolt.y + 3, 2, bolt.h - 6);
-    }
-    for (const foe of state.foes) if (foe.active) paintFoe(foe);
-    for (const spark of state.sparks) {
-      if (!spark.active) continue;
-      ctx.globalAlpha = 1 - spark.age / spark.life;
-      ctx.fillStyle = spark.color;
-      ctx.fillRect(spark.x - spark.size / 2, spark.y - spark.size / 2, spark.size, spark.size);
-    }
-    ctx.globalAlpha = 1;
-    paintShip(state);
-    paintHud(state);
-
-    if (screen === SCREEN_TITLE) {
-      paintPanel('CRYSTAL COMET', PALETTE.ship, [
-        { text: 'Blast the falling crystal swarm. Dive for the cores they drop', size: 22 },
-        { text: 'to build your score chain — one hit and the chain is gone.', size: 22 },
-        { text: 'Steer: arrow keys / WASD or mouse · Fire: hold Space or mouse', size: 21 },
-        { text: 'Green cores grant TWIN GUNS. P pauses · M mutes.', size: 21 },
-        { text: `Best score: ${best}`, color: PALETTE.core, size: 24 },
-      ], 'Press Space or click to launch');
-    } else if (screen === SCREEN_PAUSED) {
-      paintPanel('PAUSED', PALETTE.ink, [
-        { text: 'The swarm holds its breath.', size: 22 },
-      ], 'Press P or Space to resume');
-    } else if (screen === SCREEN_OVER) {
-      paintPanel('GAME OVER', PALETTE.warn, [
-        { text: `Final score: ${state.score}`, color: PALETTE.ink, size: 34 },
-        { text: `You reached wave ${state.wave} · Best score: ${best}`, size: 23 },
-      ], 'Press Space or click to fly again');
-    }
-  }
-
-  return {
-    draw,
-    /** Convert a client-space point into stage coordinates. */
-    toStageX(clientX) {
-      return (clientX * (window.devicePixelRatio || 1) - view.x) / view.scale;
-    },
-    toStageY(clientY) {
-      return (clientY * (window.devicePixelRatio || 1) - view.y) / view.scale;
-    },
-  };
+/**
+ * Paint one frame.
+ * ui: { phase: 'title' | 'playing' | 'paused' | 'over',
+ *       banner: { text, left } | null, best, muted }
+ */
+export function drawScene(ctx, run, ui) {
+  paintBackdrop(ctx, run.time);
+  for (const core of run.cores) paintCore(ctx, core, run.time);
+  for (const foe of run.foes) paintFoe(ctx, foe, run.time);
+  for (const bolt of run.bolts) paintBolt(ctx, bolt);
+  paintSparks(ctx, run.sparks);
+  if (ui.phase !== 'title') paintShip(ctx, run);
+  paintHud(ctx, run, ui);
+  paintBanner(ctx, ui.banner);
+  if (ui.phase === 'title') paintTitle(ctx, run, ui);
+  else if (ui.phase === 'paused') paintPaused(ctx);
+  else if (ui.phase === 'over') paintOver(ctx, run, ui);
 }

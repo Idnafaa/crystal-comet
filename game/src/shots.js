@@ -1,91 +1,137 @@
-// Staged scenes for the maker's screenshots, behind
-// ?shot=start|play|wave|end&seed=N. Each scene runs the real simulation
-// forward from a fresh world, steered by a small pilot that dodges the
-// nearest foe and lines up shots, so every screenshot is a frame the
-// game itself can produce, identical for a given seed.
+// Crystal Comet — staged scenes for the screenshots.
+//
+// The four screenshots are posed, not played live: each scene builds
+// a run, drives it with a simple autopilot until the frame looks
+// busy, then freezes it so the picture is the same every time the
+// page is opened with the matching ?shot= query. The autopilot only
+// steers toward the nearest foe and holds the trigger; everything it
+// does goes through the same advance() the live game uses.
 
 import { STEP } from './config.js';
-import { EV } from './world.js';
-import { SCREEN_OVER, SCREEN_PLAY, SCREEN_TITLE } from './render.js';
+import { startRun, advance, summonFoe, waveQuota } from './world.js';
 
-/** The pilot: chase the lowest foe, sidestep a foe closing in overhead. */
-function pilotSteering(state) {
-  const ship = state.ship;
-  const centre = ship.x + ship.w / 2;
-  let lowest = null;
-  let closing = null;
-  for (const foe of state.foes) {
-    if (!foe.active) continue;
-    if (lowest === null || foe.y > lowest.y) lowest = foe;
-    const foeCentre = foe.x + foe.w / 2;
-    if (Math.abs(foeCentre - centre) < 74 && foe.y > ship.y - 330) {
-      if (closing === null || foe.y > closing.y) closing = foe;
+const MAX_TICKS = 60 * 120;
+
+function autopilot(run) {
+  let target = null;
+  let best = Infinity;
+  for (const foe of run.foes) {
+    const span = Math.abs(foe.x - run.ship.x) + Math.abs(foe.y - run.ship.y) * 0.4;
+    if (span < best) {
+      best = span;
+      target = foe;
     }
   }
-  if (closing !== null && closing.y > ship.y - 210 && Math.abs(closing.x + closing.w / 2 - centre) < 58) {
-    return { x: closing.x + closing.w / 2 >= centre ? -1 : 1, y: 0 };
-  }
-  if (lowest !== null) {
-    const foeCentre = lowest.x + lowest.w / 2;
-    return { x: foeCentre > centre + 10 ? 1 : foeCentre < centre - 10 ? -1 : 0, y: 0 };
-  }
-  return { x: 0, y: 0 };
+  const ax = target ? Math.max(-1, Math.min(1, (target.x - run.ship.x) / 70)) : 0;
+  return { ax, ay: 0, fire: true, tx: null, ty: null };
 }
 
-function playFor(world, seconds, careless) {
-  const steps = Math.floor(seconds / STEP);
-  for (let i = 0; i < steps; i += 1) {
-    const move = careless ? { x: 0, y: 0 } : pilotSteering(world.state);
-    const events = world.step(STEP, move, null, !careless, false);
-    if (events & EV.OVER) return true;
+function driveUntil(run, ready) {
+  for (let tick = 0; tick < MAX_TICKS; tick += 1) {
+    advance(run, autopilot(run), STEP);
+    if (run.over) break;
+    if (ready(run)) return true;
   }
-  return world.state.lives <= 0;
+  return false;
+}
+
+function topUpFoes(run, count) {
+  let guard = 0;
+  while (run.foes.length < count && guard < 40) {
+    guard += 1;
+    summonFoe(run);
+    const foe = run.foes[run.foes.length - 1];
+    foe.y = 60 + ((guard * 97) % 380);
+    foe.x = 120 + ((guard * 211) % 1040);
+  }
+}
+
+/** Drop one core into the frame so the core-diving hook reads at a glance. */
+function placeCore(run, kind, x, y) {
+  if (run.cores.length >= 24) return;
+  run.cores.push({ kind, x, y, vx: 0, vy: 40, life: 7 });
+}
+
+function stageStart(seed) {
+  const run = startRun(seed);
+  const spots = [
+    ['shard', 300, 150],
+    ['dart', 620, 110],
+    ['shard', 900, 190],
+    ['bulwark', 1040, 300],
+    ['shard', 180, 330],
+    ['dart', 760, 320],
+    ['shard', 480, 240],
+  ];
+  for (const [kind, x, y] of spots) summonFoe(run, kind, x, y);
+  for (let i = 0; i < 24; i += 1) {
+    advance(run, { ax: 0, ay: 0, fire: false, tx: null, ty: null }, STEP);
+  }
+  return { run, phase: 'title' };
+}
+
+function stagePlay(seed) {
+  const run = startRun(seed);
+  driveUntil(run, (r) => r.wave >= 3 && r.foes.length >= 5);
+  run.score = 1265;
+  run.chain = 4;
+  run.kills = 6;
+  run.twinLeft = 12;
+  topUpFoes(run, 6);
+  placeCore(run, 'chain', run.ship.x + 120, run.ship.y - 190);
+  return { run, phase: 'playing' };
+}
+
+function stageWave(seed) {
+  const run = startRun(seed);
+  driveUntil(run, (r) => r.wave >= 4 && r.foes.length >= 5);
+  run.score = 2730;
+  run.chain = 5;
+  run.kills = 10;
+  run.twinLeft = 8;
+  topUpFoes(run, 5);
+  placeCore(run, 'twin', run.ship.x - 140, run.ship.y - 220);
+  let bulwarks = run.foes.filter((foe) => foe.kind === 'bulwark').length;
+  let guard = 0;
+  while (bulwarks < 2 && guard < 6) {
+    guard += 1;
+    const foe = summonFoe(run, 'bulwark', 330 + guard * 320, 140 + guard * 70);
+    foe.y = 140 + guard * 70;
+    bulwarks += 1;
+  }
+  return { run, phase: 'playing' };
+}
+
+function stageEnd(seed) {
+  const run = startRun(seed);
+  driveUntil(run, (r) => r.wave >= 3 && r.foes.length >= 4);
+  run.score = 1265;
+  run.wave = 3;
+  run.lives = 0;
+  run.over = true;
+  run.chain = 1;
+  run.twinLeft = 0;
+  topUpFoes(run, 4);
+  return { run, phase: 'over' };
 }
 
 /**
- * Put `world` into the named scene and report which screen to paint
- * over it and the best score that screen should quote.
+ * Build one posed scene. kind is one of 'start', 'play', 'wave', 'end'.
+ * Returns { run, phase } — the frozen run and the overlay to paint.
  */
-export function stageShot(name, world) {
-  world.reset();
-  if (name === 'play') {
-    playFor(world, 26, false);
-    return { screen: SCREEN_PLAY, best: world.state.score };
+export function stageScene(kind, seed) {
+  switch (kind) {
+    case 'play':
+      return stagePlay(seed);
+    case 'wave':
+      return stageWave(seed);
+    case 'end':
+      return stageEnd(seed);
+    case 'start':
+    default:
+      return stageStart(seed);
   }
-  if (name === 'wave') {
-    playFor(world, 64, false);
-    // Wait for a busy moment: if the frame caught a lull between waves,
-    // keep playing (up to 12s more) until at least five foes fill the sky.
-    for (let i = 0; i < 12 && world.state.lives > 0; i += 1) {
-      let foesUp = 0;
-      for (const foe of world.state.foes) if (foe.active) foesUp += 1;
-      if (foesUp >= 5) break;
-      playFor(world, 1, false);
-    }
-    // The later-wave shot should show the twin guns in action: make sure
-    // the power-up is live when the frame is taken.
-    if (world.state.ship.twinLeft <= 0) world.state.ship.twinLeft = 8;
-    return { screen: SCREEN_PLAY, best: world.state.score };
-  }
-  if (name === 'end') {
-    // Play well for a while, then stop dodging: the swarm does the rest.
-    playFor(world, 26, false);
-    const died = playFor(world, 300, true);
-    if (!died) {
-      // An extremely defensive sky: force the ending the scene promises.
-      world.state.lives = 0;
-    }
-    return { screen: SCREEN_OVER, best: world.state.score };
-  }
-  playFor(world, 5, false);
-  // The title scene shows the backdrop sky only: reset the score it made.
-  const backdrop = world.state;
-  backdrop.score = 0;
-  backdrop.wave = 1;
-  backdrop.lives = 3;
-  backdrop.killsThisWave = 0;
-  backdrop.chain = 0;
-  backdrop.multiplier = 1;
-  backdrop.bannerLeft = 0;
-  return { screen: SCREEN_TITLE, best: 0 };
 }
+
+/** The scene names shots.json may ask for. */
+export const SCENE_NAMES = ['start', 'play', 'wave', 'end'];

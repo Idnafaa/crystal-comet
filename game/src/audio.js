@@ -1,80 +1,131 @@
-// Every sound is synthesized from oscillators — no audio files, no
-// network. A laser chirp, a soft pop for a shattered foe, a bright pair
-// of notes when a core is banked, a low thud when the hull is hit.
-// The audio context is created lazily on the first gesture, as browsers
-// require, and M toggles the mute.
+// Crystal Comet — synthesized sound.
+//
+// No audio files: every effect is an oscillator or a burst of noise
+// shaped by the Web Audio API, built the first time the player does
+// anything. Nothing here touches the DOM except through the AudioContext
+// itself, and every call is guarded so a browser without audio simply
+// stays silent instead of throwing.
 
-export function createSoundBank() {
+export function buildSoundboard() {
   let ctx = null;
+  let master = null;
   let muted = false;
 
-  function audioCtx() {
-    if (ctx === null) {
-      const Ctor = window.AudioContext || window.webkitAudioContext;
-      if (!Ctor) return null;
-      ctx = new Ctor();
+  function ensure() {
+    try {
+      if (!ctx) {
+        const AudioCtx = window.AudioContext ?? window.webkitAudioContext;
+        if (!AudioCtx) return false;
+        ctx = new AudioCtx();
+        master = ctx.createGain();
+        master.gain.value = muted ? 0 : 0.5;
+        // A gentle limiter so overlapping bursts never clip harshly.
+        const limiter = ctx.createDynamicsCompressor();
+        limiter.threshold.value = -12;
+        limiter.ratio.value = 8;
+        master.connect(limiter);
+        limiter.connect(ctx.destination);
+      }
+      if (ctx.state === 'suspended') void ctx.resume();
+      return true;
+    } catch {
+      return false;
     }
-    if (ctx.state === 'suspended') void ctx.resume();
-    return ctx;
   }
 
-  function blip(fromHz, toHz, seconds, kind, loud, delay = 0) {
-    const ac = audioCtx();
-    if (ac === null || muted) return;
-    const at = ac.currentTime + delay;
-    const osc = ac.createOscillator();
-    const gain = ac.createGain();
-    osc.type = kind;
-    osc.frequency.setValueAtTime(fromHz, at);
-    osc.frequency.exponentialRampToValueAtTime(Math.max(30, toHz), at + seconds);
-    gain.gain.setValueAtTime(loud, at);
-    gain.gain.exponentialRampToValueAtTime(0.0001, at + seconds);
-    osc.connect(gain);
-    gain.connect(ac.destination);
-    osc.start(at);
-    osc.stop(at + seconds + 0.02);
+  function blip(f0, f1, dur, type, vol, delay = 0) {
+    if (!ensure() || muted) return;
+    try {
+      const t0 = ctx.currentTime + delay;
+      const osc = ctx.createOscillator();
+      const gain = ctx.createGain();
+      osc.type = type;
+      osc.frequency.setValueAtTime(Math.max(20, f0), t0);
+      osc.frequency.exponentialRampToValueAtTime(Math.max(20, f1), t0 + dur);
+      gain.gain.setValueAtTime(vol, t0);
+      gain.gain.exponentialRampToValueAtTime(0.001, t0 + dur);
+      osc.connect(gain);
+      gain.connect(master);
+      osc.start(t0);
+      osc.stop(t0 + dur + 0.02);
+    } catch {
+      // A failed note is never worth breaking the game over.
+    }
+  }
+
+  function hiss(dur, vol, cutoff) {
+    if (!ensure() || muted) return;
+    try {
+      const t0 = ctx.currentTime;
+      const len = Math.max(1, Math.floor(ctx.sampleRate * dur));
+      const buffer = ctx.createBuffer(1, len, ctx.sampleRate);
+      const data = buffer.getChannelData(0);
+      for (let i = 0; i < len; i += 1) data[i] = (Math.random() * 2 - 1) * (1 - i / len);
+      const src = ctx.createBufferSource();
+      src.buffer = buffer;
+      const filter = ctx.createBiquadFilter();
+      filter.type = 'lowpass';
+      filter.frequency.value = cutoff;
+      const gain = ctx.createGain();
+      gain.gain.setValueAtTime(vol, t0);
+      gain.gain.exponentialRampToValueAtTime(0.001, t0 + dur);
+      src.connect(filter);
+      filter.connect(gain);
+      gain.connect(master);
+      src.start(t0);
+    } catch {
+      // Silence is an acceptable fallback for a burst that fails.
+    }
   }
 
   return {
+    /** Call from any user gesture so the browser unlocks audio. */
     unlock() {
-      audioCtx();
+      ensure();
     },
-    toggleMute() {
+    toggleMuted() {
       muted = !muted;
+      if (master) master.gain.value = muted ? 0 : 0.5;
       return muted;
     },
     isMuted() {
       return muted;
     },
     shoot() {
-      blip(920, 320, 0.09, 'square', 0.05);
+      blip(920, 480, 0.07, 'square', 0.09);
     },
-    pop(big) {
-      blip(big ? 220 : 340, 60, big ? 0.3 : 0.16, 'triangle', 0.16);
+    twinShot() {
+      blip(920, 480, 0.07, 'square', 0.07);
+      blip(1240, 640, 0.07, 'square', 0.06, 0.03);
     },
-    core(chain) {
-      const root = 520 + Math.min(chain, 10) * 45;
-      blip(root, root * 1.5, 0.12, 'sine', 0.14);
-      blip(root * 1.25, root * 1.9, 0.12, 'sine', 0.08, 0.05);
+    foeDown() {
+      blip(210, 46, 0.18, 'sawtooth', 0.16);
+      hiss(0.14, 0.12, 1400);
     },
-    twin() {
-      // A rising three-note sparkle when the twin guns switch on.
-      blip(660, 660, 0.09, 'sine', 0.13);
-      blip(880, 880, 0.09, 'sine', 0.13, 0.08);
-      blip(1320, 1760, 0.14, 'sine', 0.11, 0.16);
+    corePickup() {
+      blip(660, 990, 0.12, 'sine', 0.14);
+    },
+    twinFanfare() {
+      blip(523, 523, 0.1, 'sine', 0.14);
+      blip(659, 659, 0.1, 'sine', 0.14, 0.06);
+      blip(784, 784, 0.16, 'sine', 0.16, 0.12);
     },
     hurt() {
-      blip(160, 45, 0.4, 'sawtooth', 0.2);
+      blip(170, 55, 0.3, 'sawtooth', 0.2);
+      hiss(0.25, 0.16, 900);
     },
     waveClear() {
-      blip(440, 440, 0.1, 'sine', 0.12);
-      blip(554, 554, 0.1, 'sine', 0.12, 0.1);
-      blip(659, 880, 0.18, 'sine', 0.12, 0.2);
+      blip(392, 392, 0.14, 'triangle', 0.16);
+      blip(523, 523, 0.22, 'triangle', 0.16, 0.14);
     },
     gameOver() {
-      blip(392, 392, 0.16, 'triangle', 0.14);
-      blip(330, 330, 0.16, 'triangle', 0.14, 0.17);
-      blip(262, 196, 0.34, 'triangle', 0.14, 0.34);
+      blip(392, 392, 0.2, 'triangle', 0.16);
+      blip(311, 311, 0.2, 'triangle', 0.16, 0.2);
+      blip(233, 180, 0.34, 'triangle', 0.16, 0.4);
+    },
+    launch() {
+      blip(330, 660, 0.12, 'sine', 0.12);
+      blip(494, 988, 0.14, 'sine', 0.12, 0.09);
     },
   };
 }

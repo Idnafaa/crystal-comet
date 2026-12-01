@@ -1,150 +1,210 @@
-// Boot, screens and the main loop. Input is sampled every frame, the
-// world advances in fixed ticks, sound answers the world's events, and
-// the renderer paints the result. Screens: title, play, paused, game
-// over. ?shot=start|play|wave|end&seed=N stages a screenshot scene
-// instead of the interactive game.
+// Crystal Comet — wiring: canvas, loop, phases, sound, status line.
+//
+// The loop runs on a fixed 1/60 step so the match plays the same on
+// any display. Phases are title -> playing -> paused -> over, with
+// Space restarting instantly from the title and the game-over panel.
+// With ?shot=start|play|wave|end in the URL the page instead poses
+// one frozen scene for the screenshots and never starts the loop.
 
-import { BEST_SCORE_KEY, STEP } from './config.js';
-import { makeRandom } from './random.js';
-import { createWorld, EV } from './world.js';
-import { createInput, PRESS_MUTE, PRESS_PAUSE, PRESS_START } from './input.js';
-import { createRenderer, SCREEN_OVER, SCREEN_PAUSED, SCREEN_PLAY, SCREEN_TITLE } from './render.js';
-import { createSoundBank } from './audio.js';
-import { stageShot } from './shots.js';
-
-// Cap how much real time one frame may swallow, so a tab that was
-// hidden does not fast-forward the whole run when it returns.
-const MAX_FRAME_SECONDS = 0.25;
-
-const params = new URLSearchParams(window.location.search);
-const shotName = params.get('shot');
-const seedParam = Number.parseInt(params.get('seed') ?? '', 10);
-const seed = Number.isInteger(seedParam) ? seedParam : Math.floor(Math.random() * 4294967296);
+import { STAGE, STEP, BEST_SCORE_KEY } from './config.js';
+import { createInput, PRESS_START, PRESS_PAUSE, PRESS_MUTE } from './input.js';
+import { buildSoundboard } from './audio.js';
+import { startRun, advance } from './world.js';
+import { drawScene } from './render.js';
+import { stageScene } from './shots.js';
 
 const canvas = document.getElementById('game');
-const status = document.getElementById('status');
-const renderer = createRenderer(canvas);
-const world = createWorld(makeRandom(seed));
-const sound = createSoundBank();
+const statusEl = document.getElementById('status');
+const ctx = canvas.getContext('2d');
+const params = new URLSearchParams(window.location.search);
 
-function loadBest() {
-  try {
-    return Number.parseInt(window.localStorage.getItem(BEST_SCORE_KEY) ?? '0', 10) || 0;
-  } catch {
-    return 0;
-  }
+const seedParam = Number(params.get('seed'));
+const seed = Number.isFinite(seedParam) && seedParam > 0 ? seedParam : (Math.random() * 0x7fffffff) | 0;
+const shotKind = params.get('shot');
+
+const sounds = buildSoundboard();
+let best = 0;
+try {
+  best = Number(window.localStorage.getItem(BEST_SCORE_KEY) ?? 0) || 0;
+} catch {
+  best = 0;
 }
-
-function storeBest(value) {
+function saveBest(value) {
+  best = value;
   try {
     window.localStorage.setItem(BEST_SCORE_KEY, String(value));
   } catch {
-    // Private mode: the best score simply lasts for this visit.
+    // A best score the browser will not keep is not worth an error.
   }
 }
 
-if (shotName) {
-  const scene = stageShot(shotName, world);
-  let painted = 0;
-  const paint = () => {
-    renderer.draw(world.state, scene.screen, scene.best);
-    painted += 1;
-    if (painted < 3) requestAnimationFrame(paint);
-    else window.__shotReady = true;
-  };
-  requestAnimationFrame(paint);
-} else {
-  const input = createInput(canvas, (x) => renderer.toStageX(x), (y) => renderer.toStageY(y));
-  let screen = SCREEN_TITLE;
-  let best = loadBest();
-  let accumulator = 0;
-  let last = performance.now();
+const view = { scale: 1, ox: 0, oy: 0, dpr: 1 };
 
-  const announce = (message) => {
-    status.textContent = message;
-  };
+function fitCanvas() {
+  view.dpr = Math.min(2, window.devicePixelRatio || 1);
+  const w = window.innerWidth;
+  const h = window.innerHeight;
+  canvas.width = Math.round(w * view.dpr);
+  canvas.height = Math.round(h * view.dpr);
+  view.scale = Math.min(w / STAGE.width, h / STAGE.height);
+  view.ox = (w - STAGE.width * view.scale) / 2;
+  view.oy = (h - STAGE.height * view.scale) / 2;
+}
+
+const pad = createInput(
+  canvas,
+  (clientX) => (clientX - canvas.getBoundingClientRect().left - view.ox) / view.scale,
+  (clientY) => (clientY - canvas.getBoundingClientRect().top - view.oy) / view.scale,
+);
+
+let lastStatus = '';
+function setStatus(text) {
+  if (text === lastStatus) return;
+  lastStatus = text;
+  statusEl.textContent = text;
+}
+
+function paint(run, phase, banner) {
+  const dpr = view.dpr;
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  ctx.fillStyle = '#070a18';
+  ctx.fillRect(0, 0, window.innerWidth, window.innerHeight);
+  ctx.setTransform(dpr * view.scale, 0, 0, dpr * view.scale, dpr * view.ox, dpr * view.oy);
+  drawScene(ctx, run, { phase, banner, best, muted: sounds.isMuted() });
+}
+
+function reactTo(events) {
+  for (const event of events) {
+    if (event.type === 'shoot') {
+      if (event.twin) sounds.twinShot();
+      else sounds.shoot();
+    } else if (event.type === 'foeDown') {
+      sounds.foeDown();
+    } else if (event.type === 'core') {
+      sounds.corePickup();
+    } else if (event.type === 'twin') {
+      sounds.twinFanfare();
+      setStatus(`Twin guns! Chain x${event.chain}.`);
+    } else if (event.type === 'hurt') {
+      sounds.hurt();
+      setStatus(`Hit! ${event.lives} ${event.lives === 1 ? 'life' : 'lives'} left. Chain reset.`);
+    } else if (event.type === 'clear') {
+      sounds.waveClear();
+      setStatus(`Wave ${event.wave - 1} clear! Bonus ${event.bonus}.`);
+      return event;
+    } else if (event.type === 'over') {
+      sounds.gameOver();
+      if (event.score > best) saveBest(event.score);
+      setStatus(`Game over. Final score ${event.score}.`);
+    }
+  }
+  return null;
+}
+
+if (shotKind) {
+  // Posed scene: draw the frozen frame, repaint on resize, never play.
+  const staged = stageScene(shotKind, seed);
+  fitCanvas();
+  window.addEventListener('resize', () => {
+    fitCanvas();
+    paint(staged.run, staged.phase, null);
+  });
+  paint(staged.run, staged.phase, null);
+  setStatus(
+    staged.phase === 'title'
+      ? 'Crystal Comet. Title screen.'
+      : staged.phase === 'over'
+        ? `Game over. Final score ${staged.run.score}.`
+        : `Crystal Comet, wave ${staged.run.wave}, score ${staged.run.score}.`,
+  );
+} else {
+  let run = startRun(seed);
+  let phase = 'title';
+  let banner = null;
+  let bannerUntil = 0;
+  let lastTick = performance.now();
+  let debt = 0;
 
   function beginRun() {
-    sound.unlock();
-    world.reset();
-    accumulator = 0;
-    screen = SCREEN_PLAY;
-    announce(`Crystal Comet launched. Wave 1, ${world.state.lives} lives.`);
+    run = startRun((Math.random() * 0x7fffffff) | 0);
+    phase = 'playing';
+    banner = null;
+    sounds.launch();
+    setStatus('Wave 1. Good luck.');
   }
 
-  function endRun() {
-    screen = SCREEN_OVER;
-    if (world.state.score > best) {
-      best = world.state.score;
-      storeBest(best);
-    }
-    sound.gameOver();
-    announce(`Game over. Final score ${world.state.score}. Best ${best}.`);
-  }
-
-  function answerEvents(events) {
-    if (events & EV.SHOT) sound.shoot();
-    if (events & EV.POP) sound.pop(false);
-    if (events & EV.CORE) sound.core(world.state.chain);
-    if (events & EV.TWIN) sound.twin();
-    if (events & EV.WAVE_CLEAR) {
-      sound.waveClear();
-      announce(`Wave ${world.state.wave - 1} cleared. Bonus banked.`);
-    }
-    if (events & EV.HURT) {
-      sound.hurt();
-      announce(world.state.lives === 1 ? 'Hull hit. One life left.' : `Hull hit. ${world.state.lives} lives left.`);
-    }
-    if (events & EV.OVER) endRun();
-  }
-
-  function consumePresses() {
-    const presses = input.takePresses();
-    if (presses & PRESS_MUTE) sound.toggleMute();
-    if (presses & PRESS_START) {
-      if (screen === SCREEN_TITLE || screen === SCREEN_OVER) beginRun();
-      else if (screen === SCREEN_PAUSED) screen = SCREEN_PLAY;
-    }
-    if (presses & PRESS_PAUSE) {
-      if (screen === SCREEN_PLAY) {
-        screen = SCREEN_PAUSED;
-        announce('Paused.');
-      } else if (screen === SCREEN_PAUSED) {
-        screen = SCREEN_PLAY;
-        announce('Playing.');
-      }
-    }
-  }
-
-  function frame(now) {
-    requestAnimationFrame(frame);
-    accumulator += Math.min((now - last) / 1000, MAX_FRAME_SECONDS);
-    last = now;
-    consumePresses();
-    if (screen === SCREEN_PLAY || screen === SCREEN_TITLE) {
-      const backdrop = screen === SCREEN_TITLE;
-      while (accumulator >= STEP && (screen === SCREEN_PLAY || screen === SCREEN_TITLE)) {
-        const move = backdrop ? { x: 0, y: 0 } : input.axes();
-        const target = backdrop ? null : input.pointerTarget();
-        const firing = !backdrop && input.firing();
-        const events = world.step(STEP, move, target, firing, backdrop);
-        if (!backdrop) answerEvents(events);
-        accumulator -= STEP;
-        if (screen !== SCREEN_PLAY && screen !== SCREEN_TITLE) break;
-      }
-    } else {
-      accumulator = 0;
-    }
-    renderer.draw(world.state, screen, best);
-  }
-
-  document.addEventListener('visibilitychange', () => {
-    if (document.hidden && screen === SCREEN_PLAY) {
-      screen = SCREEN_PAUSED;
-      announce('Paused.');
+  window.addEventListener('keydown', () => sounds.unlock(), { once: true });
+  window.addEventListener('pointerdown', () => sounds.unlock(), { once: true });
+  window.addEventListener('blur', () => {
+    if (phase === 'playing') {
+      phase = 'paused';
+      setStatus('Paused.');
     }
   });
+  document.addEventListener('visibilitychange', () => {
+    if (document.hidden && phase === 'playing') {
+      phase = 'paused';
+      setStatus('Paused.');
+    }
+  });
+  window.addEventListener('resize', fitCanvas);
+  fitCanvas();
 
-  announce('Crystal Comet. Press Space or click to launch.');
+  function frame(now) {
+    const elapsed = Math.min(0.1, (now - lastTick) / 1000);
+    lastTick = now;
+
+    const presses = pad.takePresses();
+    if (presses & PRESS_MUTE) {
+      const muted = sounds.toggleMuted();
+      setStatus(muted ? 'Muted.' : 'Sound on.');
+    }
+    if (presses & PRESS_START) {
+      sounds.unlock();
+      if (phase === 'title' || phase === 'over') beginRun();
+    }
+    if (presses & PRESS_PAUSE) {
+      if (phase === 'playing') {
+        phase = 'paused';
+        setStatus('Paused.');
+      } else if (phase === 'paused') {
+        phase = 'playing';
+        setStatus(`Wave ${run.wave}. Score ${run.score}.`);
+      }
+    }
+
+    if (phase === 'playing') {
+      debt += elapsed;
+      let guard = 0;
+      while (debt >= STEP && guard < 5) {
+        debt -= STEP;
+        guard += 1;
+        const axes = pad.axes();
+        const pointer = pad.pointerTarget();
+        const events = advance(
+          run,
+          { ax: axes.x, ay: axes.y, fire: pad.firing(), tx: pointer ? pointer.x : null, ty: pointer ? pointer.y : null },
+          STEP,
+        );
+        const cleared = reactTo(events);
+        if (cleared) {
+          banner = { text: `WAVE ${cleared.wave - 1} CLEAR!  +${cleared.bonus}`, left: 1.8 };
+          bannerUntil = performance.now() + 1800;
+        }
+        if (run.over) phase = 'over';
+      }
+      if (guard === 5) debt = 0;
+    } else {
+      run.time += elapsed;
+      debt = 0;
+    }
+
+    if (banner && performance.now() > bannerUntil) banner = null;
+    if (banner) banner.left = Math.max(0, (bannerUntil - performance.now()) / 1000);
+    paint(run, phase, banner);
+    requestAnimationFrame(frame);
+  }
+
+  setStatus('Crystal Comet. Press Space to fly.');
   requestAnimationFrame(frame);
 }
